@@ -42,6 +42,14 @@ FEED_URL = "https://gtfs.ovapi.nl/nl/vehiclePositions.pb"
 GTFS_ZIP_URL = "https://gtfs.ovapi.nl/nl/gtfs-nl.zip"
 USER_AGENT = "bussie.hodc.nl/0.1 (herm@theijssen.nl)"
 
+# Het ovapi-beleid (gtfs.ovapi.nl/README) zegt dat de realtime-feed maximaal
+# één keer per minuut ververst. Pollen we vaker, dan krijgen we 429's en
+# verliezen we de data helemaal. 65 s geeft ruimte bovenop de minuut.
+POLL_INTERVAL = 65
+# Bij een 429 even pas op de place houden in plaats van meteen opnieuw te
+# vragen — dat maakt de rate limit alleen erger.
+RATE_LIMIT_PAUZE = 90
+
 # Gebied → gebiedsfilter (bounding box lat/lon) en vervoerders.
 # Een lege operatorlijst betekent: alle vervoerders in de feed.
 CITIES = {
@@ -392,7 +400,13 @@ def fetch_realtime():
     """Haal realtime vehiclePositions.pb op en parse. Met caching headers."""
     global _last_etag, _last_modified
     try:
-        headers = {"User-Agent": USER_AGENT}
+        headers = {
+            "User-Agent": USER_AGENT,
+            # Het ovapi-beleid vraagt expliciet om gzip: de feed is ~225 KB
+            # ruw en ~30 KB gecomprimeerd. Dat scheelt bandbreedte én het
+            # houdt ons ruimer onder hun rate limit.
+            "Accept-Encoding": "gzip",
+        }
         # Stuur If-None-Match / If-Modified-Since mee om 304's te krijgen
         if _last_etag:
             headers["If-None-Match"] = _last_etag
@@ -405,6 +419,8 @@ def fetch_realtime():
             _last_etag = resp.headers.get("ETag", _last_etag)
             _last_modified = resp.headers.get("Last-Modified", _last_modified)
             data = resp.read()
+            if resp.headers.get("Content-Encoding", "") == "gzip":
+                data = gziplib.decompress(data)
         log.debug("Realtime feed: %d bytes (etag=%s)", len(data), _last_etag)
 
         feed = gtfs_realtime_pb2.FeedMessage()
@@ -415,7 +431,10 @@ def fetch_realtime():
             log.debug("Realtime feed niet gewijzigd (304)")
             return None  # Geen nieuwe data — behoud cache
         if e.code == 429:
-            log.warning("Rate limit bereikt (429) — volgende poging over 60s")
+            # Ons eigen tempo was de oorzaak: we pollden vaker dan de feed
+            # ververst. Niet meteen opnieuw vragen, maar de pas eruit houden.
+            log.warning("Rate limit bereikt (429) — %ds pauze", RATE_LIMIT_PAUZE)
+            time.sleep(RATE_LIMIT_PAUZE)
             return None
         log.warning("Realtime fetch HTTP %d: %s", e.code, e.reason)
         return None
@@ -427,57 +446,77 @@ def fetch_realtime():
 # Trace database + feed timestamp voor data_ts
 _trace_db = None
 _last_feed_ts = 0
+_laatste_opruiming = 0
 
 def poll_loop():
-    """Continu realtime data ophalen, elke 30 seconden.
+    """Continu realtime data ophalen, elke POLL_INTERVAL seconden.
     Slaat posities op in SQLite voor route-reconstructie."""
     global _trace_db, _last_feed_ts
-    log.info("Realtime poll loop gestart (interval: 20s)")
+    log.info("Realtime poll loop gestart (interval: %ds)", POLL_INTERVAL)
     _trace_db = get_db()
     rondes = 0
     while True:
         rondes += 1
-        # Ongeveer één keer per uur de oude posities opruimen
-        if rondes % 180 == 1:
-            try:
-                with DB_LOCK:
-                    ruim_op(_trace_db)
-            except Exception as e:
-                log.warning("Opruimen mislukt: %s", e)
-        feed = fetch_realtime()
-        if feed:
-            _last_feed_ts = feed.header.timestamp
-            with REALTIME_LOCK:
-                all_vehicles = []
-                for city in (STANDAARD_GEBIED,):
-                    vehicles = filter_vehicles(feed, city)
-                    REALTIME_CACHE[city] = {
-                        "v": 1,
-                        "ts": int(time.time()),
-                        "voertuigen": vehicles,
-                    }
-                    all_vehicles.extend(vehicles)
-                log.info("Realtime update: %s",
-                         ", ".join(f"{c}={len(REALTIME_CACHE[c]['voertuigen'])}" for c in CITIES))
-                
-                # Sla posities op in trace database
-                if _trace_db and all_vehicles:
-                    try:
-                        # store_positions vergrendelt zelf al (_db_lock in
-                        # trace_db.py) — hier nog eens DB_LOCK pakken zou
-                        # met hetzelfde (niet-reentrant) lock-object
-                        # onherroepelijk vastlopen.
-                        stored = store_positions(_trace_db, all_vehicles)
-                        if stored > 0:
-                            log.debug("  %d posities opgeslagen in trace db", stored)
-                    except Exception as e:
-                        # Een SQLite-hik (bv. gelijktijdige /api/traces/regenerate)
-                        # mag deze thread niet fataal worden — anders blijft de
-                        # kaart draaien op bevroren data zonder dat iets het merkt.
-                        log.warning("Wegschrijven posities mislukt: %s", e)
+        # Elke ronde in een eigen try: een exception mag de thread nooit
+        # stilletjes doden. Op 23 nov 2026 gebeurde precies dat — een
+        # KeyError in de logregel sloopte de lus en de kaart draaide
+        # dagenlang op een bevroren snapshot zonder dat iemand het merkte.
+        try:
+            poll_ronde(rondes)
+        except Exception:
+            log.exception("Pollronde mislukt — lus gaat verder")
+        # Het eigen tempo waarmee de kaart ververst wordt. De feed zelf
+        # ververst maximaal per minuut (zie POLL_INTERVAL).
+        time.sleep(POLL_INTERVAL)
 
-        # 20 seconden — eigen tempo, data wordt via SQLite geserveerd
-        time.sleep(20)
+
+def poll_ronde(rondes):
+    """Eén ronde: ophalen, filteren, in de cache zetten en wegschrijven."""
+    global _last_feed_ts, _laatste_opruiming
+    feed = fetch_realtime()
+    if feed:
+        _last_feed_ts = feed.header.timestamp
+        with REALTIME_LOCK:
+            all_vehicles = []
+            # Alle gebieden bijwerken, niet alleen het standaardgebied: de
+            # cache wordt door /api/voertuigen?stad=... per gebied opgehaald.
+            for city in CITIES:
+                vehicles = filter_vehicles(feed, city)
+                REALTIME_CACHE[city] = {
+                    "v": 1,
+                    "ts": int(time.time()),
+                    "voertuigen": vehicles,
+                }
+                if city == STANDAARD_GEBIED:
+                    all_vehicles.extend(vehicles)
+            log.info("Realtime update: %s",
+                     ", ".join(
+                         f"{c}={len(REALTIME_CACHE.get(c, {}).get('voertuigen', []))}"
+                         for c in CITIES))
+
+        # Sla posities op in trace database
+        if _trace_db and all_vehicles:
+            try:
+                # store_positions vergrendelt zelf al (_db_lock in
+                # trace_db.py) — hier nog eens DB_LOCK pakken zou met hetzelfde
+                # (niet-reentrant) lock-object onherroepelijk vastlopen.
+                stored = store_positions(_trace_db, all_vehicles)
+                if stored > 0:
+                    log.debug("  %d posities opgeslagen in trace db", stored)
+            except Exception as e:
+                # Een SQLite-hik (bv. gelijktijdige /api/traces/regenerate)
+                # mag deze thread niet fataal worden.
+                log.warning("Wegschrijven posities mislukt: %s", e)
+
+    # Eén keer per uur de oude posities opruimen. Ná het ophalen, zodat het
+    # opruimen (dat tientallen seconden duurt) de verse data niet vertraagt.
+    if time.time() - _laatste_opruiming > 3600:
+        _laatste_opruiming = time.time()
+        try:
+            with DB_LOCK:
+                ruim_op(_trace_db)
+        except Exception as e:
+            log.warning("Opruimen mislukt: %s", e)
 
 
 # ---------------------------------------------------------------------------
