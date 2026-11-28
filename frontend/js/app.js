@@ -332,8 +332,25 @@ function updateStatusregel() {
   const delen = [`${totalen.bussen} bussen`];
   if (totalen.treinen) delen.push(`${totalen.treinen} treinen`);
   if (totalen.schepen) delen.push(`${totalen.schepen} schepen`);
+
+  // Belangrijk: toon hoe oud de DATA is, niet de klok van deze browser.
+  // Met new Date() meldde de site ook bij vijf dagen oude, bevroren data
+  // 'bijgewerkt 22:14' — waardoor niemand merkte dat de kaart dood was.
+  let leeftijd = '';
+  if (lastDataTs) {
+    const ouder = Math.round((Date.now() / 1000) - lastDataTs);
+    if (ouder < 90) {
+      leeftijd = ' · live';
+    } else if (ouder < 3600) {
+      leeftijd = ` · ${Math.round(ouder / 60)} min geleden`;
+    } else if (ouder < 86400 * 2) {
+      leeftijd = ` · ${Math.round(ouder / 3600)} uur geleden`;
+    } else {
+      leeftijd = ` · ${Math.round(ouder / 86400)} dagen geleden`;
+    }
+  }
   document.getElementById('laden').textContent =
-    `${delen.join(' · ')} live · bijgewerkt ${new Date().toLocaleTimeString('nl-NL')}`;
+    `${delen.join(' · ')}${leeftijd}`;
 }
 
 // ---------------------------------------------------------------------------

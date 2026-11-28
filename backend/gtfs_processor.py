@@ -398,7 +398,7 @@ _last_modified = None
 
 def fetch_realtime():
     """Haal realtime vehiclePositions.pb op en parse. Met caching headers."""
-    global _last_etag, _last_modified
+    global _last_etag, _last_modified, _rate_limited_until
     try:
         headers = {
             "User-Agent": USER_AGENT,
@@ -432,9 +432,13 @@ def fetch_realtime():
             return None  # Geen nieuwe data — behoud cache
         if e.code == 429:
             # Ons eigen tempo was de oorzaak: we pollden vaker dan de feed
-            # ververst. Niet meteen opnieuw vragen, maar de pas eruit houden.
-            log.warning("Rate limit bereikt (429) — %ds pauze", RATE_LIMIT_PAUZE)
-            time.sleep(RATE_LIMIT_PAUZE)
+            # ververst. Niet meteen opnieuw vragen, maar de pas eruit
+            # houden. De pauze gebeurt in de poll-lus, niet hier: deze
+            # functie wordt ook tijdens het opstarten aangeroepen en dan
+            # zou de hele server pas 90 seconden later gaan luisteren.
+            _rate_limited_until = time.time() + RATE_LIMIT_PAUZE
+            log.warning("Rate limit bereikt (429) — pas %ds pauze",
+                        RATE_LIMIT_PAUZE)
             return None
         log.warning("Realtime fetch HTTP %d: %s", e.code, e.reason)
         return None
@@ -447,6 +451,8 @@ def fetch_realtime():
 _trace_db = None
 _last_feed_ts = 0
 _laatste_opruiming = 0
+# Tot wanneer we vanwege een 429 niet mogen vragen.
+_rate_limited_until = 0
 
 def poll_loop():
     """Continu realtime data ophalen, elke POLL_INTERVAL seconden.
@@ -455,6 +461,9 @@ def poll_loop():
     log.info("Realtime poll loop gestart (interval: %ds)", POLL_INTERVAL)
     _trace_db = get_db()
     rondes = 0
+    # Even wachten: main() heeft net de eerste fetch gedaan. Twee requests
+    # vlak na elkaar is precies wat een 429 veroorzaakt.
+    time.sleep(POLL_INTERVAL)
     while True:
         rondes += 1
         # Elke ronde in een eigen try: een exception mag de thread nooit
@@ -467,12 +476,20 @@ def poll_loop():
             log.exception("Pollronde mislukt — lus gaat verder")
         # Het eigen tempo waarmee de kaart ververst wordt. De feed zelf
         # ververst maximaal per minuut (zie POLL_INTERVAL).
-        time.sleep(POLL_INTERVAL)
+        # Na een 429 wachten we langer: de pas eruit houden maakt de
+        # rate limit alleen erger.
+        wachttijd = POLL_INTERVAL
+        if _rate_limited_until > time.time():
+            wachttijd = max(wachttijd, _rate_limited_until - time.time())
+        time.sleep(wachttijd)
 
 
 def poll_ronde(rondes):
     """Eén ronde: ophalen, filteren, in de cache zetten en wegschrijven."""
     global _last_feed_ts, _laatste_opruiming
+    # Komt er van een eerdere 429, dan wachten we tot de pauze voorbij is.
+    if _rate_limited_until > time.time():
+        return
     feed = fetch_realtime()
     if feed:
         _last_feed_ts = feed.header.timestamp
@@ -1058,7 +1075,9 @@ def main():
                 }
             log.info("Stad %s: %d voertuigen gevonden", city, len(vehicles))
 
-    # Start poll loop in achtergrond
+    # Start poll loop in achtergrond. De lus wacht eerst zijn eigen
+    # interval af: main() heeft net al een fetch gedaan en twee requests
+    # vlak na elkaar is precies wat een 429 veroorzaakt.
     poll_thread = threading.Thread(target=poll_loop, daemon=True)
     poll_thread.start()
 
