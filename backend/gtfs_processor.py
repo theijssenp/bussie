@@ -453,6 +453,10 @@ _last_feed_ts = 0
 _laatste_opruiming = 0
 # Tot wanneer we vanwege een 429 niet mogen vragen.
 _rate_limited_until = 0
+# Wanneer was de laatste pollronde? De watchdog kijkt hiernaar.
+_laatste_ronde_ts = 0
+# De draadende poll-lus, zodat de watchdog hem kan herstarten.
+_poll_thread = None
 
 def poll_loop():
     """Continu realtime data ophalen, elke POLL_INTERVAL seconden.
@@ -482,6 +486,39 @@ def poll_loop():
         if _rate_limited_until > time.time():
             wachttijd = max(wachttijd, _rate_limited_until - time.time())
         time.sleep(wachttijd)
+
+
+def watchdog_loop():
+    """Kijk elke minuut of de poll-lus nog loopt; zo niet, herstart hem.
+
+    De lus heeft een try/except per ronde, maar als de thread om een
+    andere reden weg is (vastgelopen, of een bug buiten de lus), blijft de
+    kaart stil bevroren. Deze watchdog vangt dat op.
+    """
+    log.info("Watchdog gestart")
+    while True:
+        time.sleep(60)
+        global _laatste_ronde_ts
+        ouder = time.time() - _laatste_ronde_ts
+        # Meer dan drie intervallen zonder ronde: de lus is dood.
+        if _laatste_ronde_ts and ouder > POLL_INTERVAL * 3:
+            log.error("Poll-lus al %.0f s stil — herstart hem", ouder)
+            herstart_poll_lus()
+        elif not _laatste_ronde_ts and ouder > 300:
+            # Nog geen enkele ronde geweest (bv. rate limit): niet paniek.
+            log.warning("Nog geen pollronde geweest — wacht nog even af")
+
+
+def herstart_poll_lus():
+    """Start de poll-lus opnieuw in een nieuwe thread."""
+    global _poll_thread
+    try:
+        t = threading.Thread(target=poll_loop, daemon=True)
+        t.start()
+        _poll_thread = t
+        log.info("Poll-lus herstart")
+    except Exception as e:
+        log.error("Herstarten poll-lus mislukt: %s", e)
 
 
 def poll_ronde(rondes):
@@ -524,6 +561,11 @@ def poll_ronde(rondes):
                 # Een SQLite-hik (bv. gelijktijdige /api/traces/regenerate)
                 # mag deze thread niet fataal worden.
                 log.warning("Wegschrijven posities mislukt: %s", e)
+
+    # Ook zonder verse data telt de ronde als 'de lus doet haar werk':
+    # bij een 429 is de lus immers gezond, alleen het antwoord ontbreekt.
+    global _laatste_ronde_ts
+    _laatste_ronde_ts = time.time()
 
     # Eén keer per uur de oude posities opruimen. Ná het ophalen, zodat het
     # opruimen (dat tientallen seconden duurt) de verse data niet vertraagt.
@@ -1078,8 +1120,13 @@ def main():
     # Start poll loop in achtergrond. De lus wacht eerst zijn eigen
     # interval af: main() heeft net al een fetch gedaan en twee requests
     # vlak na elkaar is precies wat een 429 veroorzaakt.
-    poll_thread = threading.Thread(target=poll_loop, daemon=True)
-    poll_thread.start()
+    global _poll_thread
+    _poll_thread = threading.Thread(target=poll_loop, daemon=True)
+    _poll_thread.start()
+
+    # Watchdog: als de poll-lus stilvalt, wordt hij herstart.
+    watchdog_thread = threading.Thread(target=watchdog_loop, daemon=True)
+    watchdog_thread.start()
 
     # Scheepvaart via AIS; zonder sleutel blijft dit gewoon uit
     global SCHEEPVAART
