@@ -1018,6 +1018,9 @@ class BussieHandler(BaseHTTPRequestHandler):
             return
 
         if path.endswith(".js"):
+            if ".." in path:
+                self.send_error(400)
+                return
             self._send_file(
                 os.path.join(os.path.dirname(__file__), "..", "frontend", path.lstrip("/")),
                 "application/javascript; charset=utf-8",
@@ -1026,6 +1029,9 @@ class BussieHandler(BaseHTTPRequestHandler):
             return
 
         if path.endswith(".css"):
+            if ".." in path:
+                self.send_error(400)
+                return
             self._send_file(
                 os.path.join(os.path.dirname(__file__), "..", "frontend", path.lstrip("/")),
                 "text/css; charset=utf-8",
