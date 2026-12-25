@@ -33,6 +33,7 @@ import trace_db as _tdb_module
 DB_LOCK = _tdb_module._db_lock
 from schepen import Scheepvaart
 from ns_trein import Treinen
+from ov_trein import RegioTreinen
 
 # ---------------------------------------------------------------------------
 # Config
@@ -70,6 +71,7 @@ STANDAARD_GEBIED = "nederland"
 
 # Cache voor statische GTFS data: route_id → {short_name, long_name, type}
 ROUTE_CACHE = {}  # route_id → {short_name, long_name, route_type}
+VERVOERDER_CACHE = {}  # agency_id → naam
 STOP_CACHE = {}   # stop_id → {name, lat, lon}
 TRIP_CACHE = {}    # trip_id → {route_id, trip_headsign, direction_id}
 # Treinritten uit dezelfde GTFS: de NS-feed geeft alleen een treinnummer, en
@@ -88,6 +90,8 @@ REALTIME_LOCK = threading.Lock()
 SCHEEPVAART = None
 # NS-treinposities (eigen achtergronddraad, elke 5s gepolld)
 TREINEN = None
+# Regionale treinen die de NS niet meldt, geschat uit hun actuele tijden
+REGIOTREINEN = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -140,6 +144,11 @@ def load_static_gtfs():
     # Parse ZIP
     log.info("Statische GTFS parsen...")
     with zipfile.ZipFile(zip_path, "r") as zf:
+        if "agency.txt" in zf.namelist():
+            with zf.open("agency.txt") as f:
+                for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8")):
+                    VERVOERDER_CACHE[row.get("agency_id", "")] = row.get("agency_name", "")
+
         # Routes
         if "routes.txt" in zf.namelist():
             with zf.open("routes.txt") as f:
@@ -197,6 +206,7 @@ def load_static_gtfs():
                     # de NS-positiefeed van een trein vertelt.
                     nummer = (row.get("trip_short_name") or "").strip()
                     if nummer and ROUTE_CACHE.get(route_id, {}).get("route_type") == TREIN_ROUTE_TYPE:
+                        TRIP_CACHE[trip_id]["nummer"] = nummer
                         TREIN_RITTEN.setdefault(nummer, []).append((
                             row.get("service_id", ""),
                             route_id,
@@ -268,6 +278,15 @@ def trein_rit(nummer, nu=None):
             _trein_rit_cache.clear()
         _trein_rit_cache[sleutel] = uit
     return uit
+
+
+def trein_vervoerder(trein):
+    """Wie deze trein rijdt en onder welk lijnnummer, voor zover bekend."""
+    route = ROUTE_CACHE.get(trein.get("rid")) or {}
+    naam = VERVOERDER_CACHE.get(route.get("agency_id", ""), "")
+    if not naam and trein.get("soort") in ("intercity", "sprinter"):
+        naam = "NS"
+    return {"vervoerder": naam, "lijn": route.get("short_name", "")}
 
 
 def build_gtfs_ids(city):
@@ -786,12 +805,15 @@ class BussieHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/treinen":
-            if TREINEN is None:
+            if TREINEN is None and REGIOTREINEN is None:
                 self._send_json({"v": 1, "treinen": [], "uit": True}, cache="no-store")
                 return
             from urllib.parse import urlparse, parse_qs
             gebied = gevraagd_gebied(parse_qs(urlparse(self.path).query))
-            alle, poll_tijd = TREINEN.momentopname()
+            alle, poll_tijd = TREINEN.momentopname() if TREINEN else ([], time.time())
+            # Wat de NS zelf meldt gaat voor; de rest vullen we aan
+            if REGIOTREINEN:
+                alle = alle + REGIOTREINEN.momentopname(behalve=[t["nummer"] for t in alle])
             # Elke trein krijgt de rit uit de dienstregeling mee (route,
             # richting en vorm), zodat de kaart hem over zijn eigen route
             # kan laten glijden in plaats van over het dichtstbijzijnde spoor.
@@ -799,8 +821,9 @@ class BussieHandler(BaseHTTPRequestHandler):
             for t in alle:
                 if not binnen_gebied(gebied, t):
                     continue
-                rit = trein_rit(t["nummer"])
-                uit.append({**t, **rit} if rit else t)
+                if not t.get("geschat"):
+                    t = {**t, **(trein_rit(t["nummer"]) or {})}
+                uit.append({**t, **trein_vervoerder(t)})
             self._send_json({
                 "v": 1,
                 "ts": int(time.time()),
@@ -811,7 +834,10 @@ class BussieHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/treinen/status":
-            self._send_json(TREINEN.status() if TREINEN else {"uit": True},
+            stand = TREINEN.status() if TREINEN else {"uit": True}
+            if REGIOTREINEN:
+                stand["regio"] = REGIOTREINEN.status()
+            self._send_json(stand,
                             cache="no-store")
             return
 
@@ -1165,6 +1191,17 @@ def main():
             TREINEN = treinen
     except Exception as e:
         log.warning("Treinen niet gestart: %s", e)
+
+    # Regionale treinen die niet in de NS-feed zitten, zoals Arriva in het
+    # noorden: geschat uit hun actuele tijden bij OVapi.
+    global REGIOTREINEN
+    try:
+        regio = RegioTreinen(TRIP_CACHE, ROUTE_CACHE, STOP_CACHE,
+                             os.path.join(DATA_DIR, "lijnen.json"), USER_AGENT)
+        regio.start()
+        REGIOTREINEN = regio
+    except Exception as e:
+        log.warning("Regionale treinen niet gestart: %s", e)
 
     # Start HTTP server
     server = ThreadedHTTPServer(("0.0.0.0", port), BussieHandler)

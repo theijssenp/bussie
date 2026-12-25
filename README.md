@@ -16,6 +16,9 @@ gtfs.ovapi.nl/nl/vehiclePositions.pb    ← Nederlandse open data (GTFS-RT proto
     - Koppelt NS-treinnummers (ns_trein.py, elke 5s bij de NS gepolld)
       aan hun rit in de GTFS, zodat /api/treinen per trein de route,
       richting en vorm meegeeft
+    - Vult regionale treinen aan die de NS niet meldt, zoals Arriva in
+      Groningen en Friesland (ov_trein.py): hun positie wordt geschat uit
+      de actuele tijden per station in trainUpdates.pb van OVapi
                                          ↓
   backend/kaart_generator.py             ← Eenmalige kaartdata generator
     - OSM data via Overpass API → isometrische JSON

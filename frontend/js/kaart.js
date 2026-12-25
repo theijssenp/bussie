@@ -178,6 +178,33 @@ const TREIN_KLEUREN = {
   trein: '#5a6472',
 };
 
+// Regionale vervoerders in hun eigen huiskleuren. `kleur` is voor het
+// streepje ver uitgezoomd, de veeg achter de trein en het kaartje.
+const VERVOERDER_STIJLEN = {
+  'Arriva': {
+    kleur: '#00a9bd',
+    stijl: { body: '#f6f8f9', onder: '#00b5c9', streep: '#7fdbe4', kop: '#00a3b8', deur: '#00899c' },
+  },
+  'Blauwnet': {
+    kleur: '#0077c0',
+    stijl: { body: '#f2f6fa', onder: '#0077c0', streep: '#7cc4ee', kop: '#005a9c', deur: '#0077c0' },
+  },
+  'RRReis': {
+    kleur: '#3b4fa0',
+    stijl: { body: '#f4f5fa', onder: '#3b4fa0', streep: '#e0457b', kop: '#2f3f85', deur: '#3b4fa0' },
+  },
+  'R-net': {
+    kleur: '#d3222a',
+    stijl: { body: '#e6e9ed', onder: '#d3222a', streep: '#8b949e', kop: '#d3222a', deur: '#a81b22' },
+  },
+};
+
+/** Kleur van een trein: die van zijn vervoerder, anders van zijn soort. */
+export function treinKleur(trein) {
+  return VERVOERDER_STIJLEN[trein.vervoerder]?.kleur ||
+    TREIN_KLEUREN[trein.soort] || TREIN_KLEUREN.trein;
+}
+
 export class IsoRenderer {
   constructor(canvas) {
     this.canvas = canvas;
@@ -1660,7 +1687,7 @@ export class IsoRenderer {
       }
       trein._sx = p.x;
       trein._sy = p.y;
-      const kleur = TREIN_KLEUREN[trein.soort] || TREIN_KLEUREN.trein;
+      const kleur = treinKleur(trein);
       const hoek = this.schermHoek(pos.hoek);
 
       if (stippen) {
@@ -3130,8 +3157,8 @@ export class IsoRenderer {
    * Het uiterlijk van één trein. Intercity's en sprinters krijgen het
    * NS-geel met blauw, maar in een paar materieeltypes (dubbeldekker,
    * koploper, nieuwe intercity; verschillende sprinters), elk met een
-   * eigen kop en indeling. Overige treinen krijgen een regionaal
-   * kleurenschema. Welk type het wordt hangt vast aan het treinnummer.
+   * eigen kop en indeling. Regionale treinen rijden in de kleuren van hun
+   * vervoerder; is die onbekend, dan in een willekeurig regionaal schema. Welk type het wordt hangt vast aan het treinnummer.
    */
   treinStijl(trein, kleur) {
     const soort = trein?.soort || 'trein';
@@ -3144,7 +3171,15 @@ export class IsoRenderer {
     const GEEL = '#ffc917', BLAUW = '#003082';
 
     let st;
-    if (soort === 'intercity') {
+    const huis = VERVOERDER_STIJLEN[trein?.vervoerder]?.stijl;
+    if (huis) {
+      st = {
+        type: 'regio', ...huis, onderHoogte: 0.28, dubbel: false, neus: 'rond', bakken: 2,
+        // In Groningen en Friesland hangt er geen bovenleiding boven de
+        // Arriva-lijnen: die treinen krijgen geen pantograaf
+        diesel: trein.vervoerder === 'Arriva' && trein.lat > 52.9,
+      };
+    } else if (soort === 'intercity') {
       const type = kies(['dubbeldekker', 'dubbeldekker', 'nieuw', 'koploper'], 1);
       st = {
         type, body: GEEL, onder: BLAUW, streep: '#ffffff',
@@ -3451,17 +3486,19 @@ export class IsoRenderer {
     const pb = Math.floor(bakken / 2);
     const px = x0Van(pb) + bakL * 0.62;
     const ph = h * 0.32;
-    ctx.fillStyle = st.dakApparatuur;
-    ctx.fillRect(px - bakL * 0.08, -h * 0.06, bakL * 0.16, h * 0.08);
-    ctx.strokeStyle = donker ? '#aab3c0' : '#4a5260';
-    ctx.lineWidth = Math.max(0.5, 0.45 * s);
-    ctx.beginPath();
-    ctx.moveTo(px - bakL * 0.07, -h * 0.05);
-    ctx.lineTo(px + bakL * 0.03, -ph * 0.55);
-    ctx.lineTo(px - bakL * 0.04, -ph);
-    ctx.moveTo(px - bakL * 0.1, -ph);
-    ctx.lineTo(px + bakL * 0.04, -ph);
-    ctx.stroke();
+    if (!st.diesel) {
+      ctx.fillStyle = st.dakApparatuur;
+      ctx.fillRect(px - bakL * 0.08, -h * 0.06, bakL * 0.16, h * 0.08);
+      ctx.strokeStyle = donker ? '#aab3c0' : '#4a5260';
+      ctx.lineWidth = Math.max(0.5, 0.45 * s);
+      ctx.beginPath();
+      ctx.moveTo(px - bakL * 0.07, -h * 0.05);
+      ctx.lineTo(px + bakL * 0.03, -ph * 0.55);
+      ctx.lineTo(px - bakL * 0.04, -ph);
+      ctx.moveTo(px - bakL * 0.1, -ph);
+      ctx.lineTo(px + bakL * 0.04, -ph);
+      ctx.stroke();
+    }
 
     ctx.restore();
 

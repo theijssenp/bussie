@@ -6,7 +6,7 @@
 // De versie-query hier moet gelijk lopen met index.html's <script>-tags:
 // Cloudflare cachet /js/*.js hardnekkig op URL, en zonder query blijft deze
 // import — anders dan de <script>-tag zelf — op een oude cache hangen.
-import { IsoRenderer, SCHIP_KLEUREN } from './kaart.js?v=50';
+import { IsoRenderer, SCHIP_KLEUREN, treinKleur } from './kaart.js?v=51';
 import { TegelBron } from './tegels.js?v=33';
 import { decodeerLijnen } from './lijnen.js?v=43';
 
@@ -1038,11 +1038,6 @@ const TREIN_NAMEN = {
   sprinter: 'Sprinter',
   trein: 'Trein',
 };
-const TREIN_KLEUREN = {
-  intercity: '#003082',
-  sprinter: '#ffc917',
-  trein: '#5a6472',
-};
 
 // Herkomst en bestemming zitten niet in de positiefeed, dus die halen we
 // pas op als je een trein aanwijst. Wat binnen is bewaren we hier, zodat
@@ -1063,26 +1058,32 @@ function ritOphalen(nummer) {
 }
 
 function toonTrein(trein) {
-  const kleur = TREIN_KLEUREN[trein.soort] || TREIN_KLEUREN.trein;
+  const kleur = treinKleur(trein);
   const kmu = trein.snelheid;
   const snelheid = kmu === null || kmu === undefined ? '—' : `${Math.round(kmu)} km/u`;
   const richting = trein.koers === null || trein.koers === undefined
     ? '—'
     : `${kompas(trein.koers)} · ${Math.round(trein.koers)}°`;
   const ouderdom = Math.max(0, Math.round(Date.now() / 1000 - trein.t));
+  const min = Math.round((trein.vertraging || 0) / 60);
   let gemeld = ouderdom < 60 ? `${ouderdom} s geleden` : `${Math.round(ouderdom / 60)} min geleden`;
   // De NS geeft een straal waarbinnen de trein zit; groeit die tot
   // kilometers, dan is de positie bevroren en rijdt de kaart door op de
   // laatste bruikbare peiling. Dat mag je zien.
   if (trein.bron !== 'KV6' && trein.nauw > 1500) gemeld += ' · positie onzeker';
 
+  // Uit de tijden per station berekend, niet gemeten
+  if (trein.geschat) gemeld = 'positie geschat';
+
   const rit = ritten.get(trein.nummer);
-  const soortNaam = (rit && rit.soort) || TREIN_NAMEN[trein.soort] || TREIN_NAMEN.trein;
+  // Regionale lijnen heten RS (stoptrein) of RE (sneltrein)
+  const regio = /^RS/.test(trein.lijn || '') ? 'Stoptrein' : /^RE/.test(trein.lijn || '') ? 'Sneltrein' : '';
+  const soortNaam = (rit && rit.soort) || TREIN_NAMEN[trein.soort] || regio || TREIN_NAMEN.trein;
   let heen = '';
   if (rit === undefined || rit === null) {
-    heen = `<div class="veld volgende">Naar<strong>…</strong></div>`;
-  } else if (rit && rit.bestemming) {
-    heen = `<div class="veld volgende">Naar<strong>${rit.bestemming}</strong></div>`;
+    heen = `<div class="veld volgende">Naar<strong>${trein.bestemming || '…'}</strong></div>`;
+  } else if ((rit && rit.bestemming) || trein.bestemming) {
+    heen = `<div class="veld volgende">Naar<strong>${(rit && rit.bestemming) || trein.bestemming}</strong></div>`;
   }
 
   busInfoDiv.innerHTML = `
@@ -1091,8 +1092,11 @@ function toonTrein(trein) {
       <span class="bestemming">${soortNaam}</span>
     </div>
     ${heen}
+    ${trein.vervoerder ? `<div class="veld"><span>Vervoerder</span><strong>${trein.vervoerder}</strong></div>` : ''}
     ${rit && rit.herkomst ? `<div class="veld"><span>Vanaf</span><strong>${rit.herkomst}</strong></div>` : ''}
     <div class="veld"><span>Snelheid</span><strong>${snelheid}</strong></div>
+    ${trein.volgende ? `<div class="veld"><span>Volgende</span><strong>${trein.volgende}</strong></div>` : ''}
+    ${trein.geschat ? `<div class="veld"><span>Vertraging</span><strong>${min > 0 ? `+${min} min` : 'geen'}</strong></div>` : ''}
     <div class="veld"><span>Koers</span><strong>${richting}</strong></div>
     ${rit && rit.stops ? `<div class="veld"><span>Stops</span><strong>${rit.stops}</strong></div>` : ''}
     <div class="veld zacht"><span>Trein ${trein.nummer}</span><span>${gemeld}</span></div>
