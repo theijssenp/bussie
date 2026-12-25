@@ -2869,12 +2869,160 @@ export class IsoRenderer {
       const kleur = route?.kleur || this.colors.route;
       const geselecteerd = this.hoveredVehicle && this.hoveredVehicle.id === v.id;
       const ms = this.snelheidVan(v);
-      if (ms !== null) {
-        this.tekenSliert(ctx, p.x, p.y, this.schermHoek(hoek), ms * 3.6, schaal, kleur);
+      const h = this.schermHoek(hoek);
+      const teken = (doel) => {
+        if (ms !== null) this.tekenSliert(doel, p.x, p.y, h, ms * 3.6, schaal, kleur);
+        this.tekenBus(doel, p.x, p.y, schaal, h, geselecteerd, kleur);
+      };
+      const ervoor = metGebouwen ? this.gebouwenVoor(p.x, p.y, schaal) : [];
+      if (!ervoor.length) {
+        teken(ctx);
+        continue;
       }
-      this.tekenBus(ctx, p.x, p.y, schaal, this.schermHoek(hoek), geselecteerd, kleur);
-      if (z > 0.6) this.tekenLijnLabel(ctx, p.x, p.y, schaal, v.lijn, kleur);
+      // De aangewezen bus schemert door het gebouw heen, anders wijs je
+      // naar iets wat je niet ziet.
+      if (geselecteerd) {
+        ctx.save();
+        ctx.globalAlpha = 0.4;
+        teken(ctx);
+        ctx.restore();
+      }
+      this.tekenAchter(ctx, p.x, p.y, ervoor, teken);
     }
+
+    // De lijnnummers als laatste: die blijven leesbaar, ook als de bus zelf
+    // achter een gebouw rijdt.
+    if (z > 0.6) {
+      for (const { v, p } of zichtbaar) {
+        this.tekenLijnLabel(ctx, p.x, p.y, schaal, v.lijn, v._route?.kleur || this.colors.route);
+      }
+    }
+  }
+
+  /**
+   * De gebouwen die vóór een voertuig op schermpunt (x, y) staan. Een gebouw
+   * steekt op het scherm omhoog, dus alles wat hem kan bedekken staat lager
+   * in beeld: we lopen vanaf het voertuig een strook naar de kijker toe af.
+   */
+  gebouwenVoor(x, y, schaal) {
+    const p = this._proj;
+    const half = 17 * schaal, top = y - 22 * schaal;
+    const uit = [];
+    const gezien = new Set();
+    // Meter per beeldpunt naar beneden, in wereldcoördinaten
+    const wx = (px, py) => (px - p.ox) / p.z * p.cos + (py - p.oy) / p.tiltZ * p.sin + p.cx;
+    const wy = (px, py) => -(px - p.ox) / p.z * p.sin + (py - p.oy) / p.tiltZ * p.cos + p.cy;
+
+    for (const t of this._zichtbareTegels || []) {
+      if (t.niveau <= 2 || !t.buildings.length) continue;
+      const index = t._gebouwIndex || (t._gebouwIndex = indexeerGebouwen(t.buildings));
+      const reik = index.maxHoogte * this.heightScale * p.z;
+      // Hoeken van de strook, en daarvan de rastervakken
+      const xs = [], ys = [];
+      for (const px of [x - half, x + half]) {
+        for (const py of [y, y + reik]) { xs.push(wx(px, py)); ys.push(wy(px, py)); }
+      }
+      const minX = Math.min(...xs), maxX = Math.max(...xs);
+      const minY = Math.min(...ys), maxY = Math.max(...ys);
+      if (maxX < t.minX || minX > t.maxX || maxY < t.minY || minY > t.maxY) continue;
+      const cx1 = Math.floor(maxX / GEBOUW_CEL), cy1 = Math.floor(maxY / GEBOUW_CEL);
+      for (let cx = Math.floor(minX / GEBOUW_CEL); cx <= cx1; cx++) {
+        for (let cy = Math.floor(minY / GEBOUW_CEL); cy <= cy1; cy++) {
+          for (const el of index.vakken.get(cx * 1e6 + cy) || []) {
+            if (gezien.has(el)) continue;
+            gezien.add(el);
+            const g = this._gebouwVoor(el, x, y, half, top);
+            if (g) uit.push(g);
+          }
+        }
+      }
+    }
+    return uit;
+  }
+
+  /** De schermvorm van dit gebouw als het een voertuig op (x, y) bedekt. */
+  _gebouwVoor(el, x, y, half, top) {
+    const p = this._proj;
+    const pts = el.pts, n = pts.length >> 1;
+    if (n < 3) return null;
+    const hoogte = Math.max(6, el.hoogte || 9) * this.heightScale * p.z;
+    const sx = new Array(n), sy = new Array(n);
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const dx = pts[i * 2] - p.cx, dy = pts[i * 2 + 1] - p.cy;
+      const px = sx[i] = (dx * p.cos - dy * p.sin) * p.z + p.ox;
+      const py = sy[i] = (dx * p.sin + dy * p.cos) * p.tiltZ + p.oy;
+      if (px < x0) x0 = px;
+      if (px > x1) x1 = px;
+      if (py < y0) y0 = py;
+      if (py > y1) y1 = py;
+    }
+    // Raakt het beeld van het gebouw dat van de bus wel?
+    if (x1 < x - half || x0 > x + half || y1 < y || y0 - hoogte > y || y1 < top) return null;
+
+    // Staat het ervoor of erachter? Kijk waar de gevel loopt recht onder de
+    // bus, of anders bij de dichtstbijzijnde hoek.
+    const kx = Math.max(x0 + 0.01, Math.min(x1 - 0.01, x));
+    let onder = -Infinity, boven = 0;
+    for (let i = 0, j = n - 1; i < n; j = i++) {
+      if ((sx[i] > kx) === (sx[j] > kx)) continue;
+      const ky = sy[j] + (sy[i] - sy[j]) * (kx - sx[j]) / (sx[i] - sx[j]);
+      if (ky > onder) onder = ky;
+      if (ky > y) boven++;
+    }
+    if (onder <= y) return null;
+    // Binnen de plattegrond: dan rijdt hij onder een overkapping door, zoals
+    // op het busstation. Daar willen we hem juist blijven zien.
+    if (kx === x && boven % 2 === 1) return null;
+    return { sx, sy, hoogte };
+  }
+
+  /**
+   * Een voertuig tekenen zonder het deel dat achter gebouwen zit. Dat gaat
+   * op een eigen canvasje waar we de gebouwen uit weggummen; de ondergrond
+   * zelf blijft onaangeroerd.
+   */
+  tekenAchter(ctx, x, y, gebouwen, teken) {
+    const maat = 280;
+    const dpr = window.devicePixelRatio || 1;
+    let cv = this._achterCanvas;
+    if (!cv || cv.width !== Math.ceil(maat * dpr)) {
+      cv = this._achterCanvas = document.createElement('canvas');
+      cv.width = cv.height = Math.ceil(maat * dpr);
+    }
+    const c = cv.getContext('2d');
+    // Op hele beeldpunten uitlijnen, anders wordt de bus wazig
+    const links = Math.round((x - maat / 2) * dpr) / dpr;
+    const boven = Math.round((y - maat / 2) * dpr) / dpr;
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.globalCompositeOperation = 'source-over';
+    c.clearRect(0, 0, cv.width, cv.height);
+    c.setTransform(dpr, 0, 0, dpr, -links * dpr, -boven * dpr);
+    teken(c);
+
+    c.globalCompositeOperation = 'destination-out';
+    c.fillStyle = c.strokeStyle = '#000';
+    c.lineWidth = 0.8;   // dicht de naden tussen gevel en dak
+    c.lineJoin = 'round';
+    for (const { sx, sy, hoogte } of gebouwen) {
+      const n = sx.length;
+      for (let i = 0, j = n - 1; i < n; j = i++) {
+        c.beginPath();
+        c.moveTo(sx[j], sy[j]);
+        c.lineTo(sx[i], sy[i]);
+        c.lineTo(sx[i], sy[i] - hoogte);
+        c.lineTo(sx[j], sy[j] - hoogte);
+        c.closePath();
+        c.fill();
+        c.stroke();
+      }
+      c.beginPath();
+      for (let i = 0; i < n; i++) c.lineTo(sx[i], sy[i] - hoogte);
+      c.closePath();
+      c.fill();
+    }
+    c.globalCompositeOperation = 'source-over';
+    ctx.drawImage(cv, links, boven, cv.width / dpr, cv.height / dpr);
   }
 
   /**
@@ -3729,6 +3877,26 @@ const GEVEL_TINTEN = [
   '#b9d8ef', // hemelblauw
   '#d5c8ee', // lila
 ];
+
+// Rastervak (m) waarin we gebouwen opzoeken die een bus kunnen bedekken
+const GEBOUW_CEL = 64;
+
+function indexeerGebouwen(gebouwen) {
+  const vakken = new Map();
+  let maxHoogte = 9;
+  for (const el of gebouwen) {
+    if (el.hoogte > maxHoogte) maxHoogte = el.hoogte;
+    const x1 = Math.floor(el.maxX / GEBOUW_CEL), y1 = Math.floor(el.maxY / GEBOUW_CEL);
+    for (let x = Math.floor(el.minX / GEBOUW_CEL); x <= x1; x++) {
+      for (let y = Math.floor(el.minY / GEBOUW_CEL); y <= y1; y++) {
+        const lijst = vakken.get(x * 1e6 + y);
+        if (lijst) lijst.push(el);
+        else vakken.set(x * 1e6 + y, [el]);
+      }
+    }
+  }
+  return { vakken, maxHoogte };
+}
 
 function klemVariatie(factor) {
   const f = parseFloat(factor);
