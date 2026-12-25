@@ -13,6 +13,7 @@ import time
 import threading
 import logging
 import os
+import shutil
 import sys
 from collections import defaultdict, OrderedDict
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -109,7 +110,7 @@ def load_static_gtfs():
 
     # Download als bestand nog niet bestaat of ouder is dan 24 uur
     need_download = True
-    if os.path.exists(zip_path):
+    if os.path.exists(zip_path) and zipfile.is_zipfile(zip_path):
         age = time.time() - os.path.getmtime(zip_path)
         if age < 86400:
             need_download = False
@@ -118,10 +119,23 @@ def load_static_gtfs():
     if need_download:
         log.info("Statische GTFS downloaden van %s", GTFS_ZIP_URL)
         req = urllib.request.Request(GTFS_ZIP_URL, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            with open(zip_path, "wb") as f:
-                f.write(resp.read())
-        log.info("Statische GTFS opgeslagen: %s (%d KB)", zip_path, os.path.getsize(zip_path) // 1024)
+        # Eerst naar een tijdelijk bestand, en pas omwisselen als het een
+        # gave zip is. Wordt de service tijdens de download herstart, of
+        # geeft de bron een foutpagina, dan blijft de vorige bundel staan:
+        # liever een dag oud dan geen dienstregeling.
+        tijdelijk = zip_path + ".tmp"
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                with open(tijdelijk, "wb") as f:
+                    shutil.copyfileobj(resp, f, 1 << 20)
+            with zipfile.ZipFile(tijdelijk) as proef:
+                proef.getinfo("trips.txt")
+            os.replace(tijdelijk, zip_path)
+            log.info("Statische GTFS opgeslagen: %s (%d KB)", zip_path, os.path.getsize(zip_path) // 1024)
+        except Exception as e:
+            if not os.path.exists(zip_path):
+                raise
+            log.warning("Statische GTFS downloaden mislukt (%s) — door met de vorige bundel", e)
 
     # Parse ZIP
     log.info("Statische GTFS parsen...")
