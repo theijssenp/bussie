@@ -168,6 +168,36 @@
     }
     #bus-info .veld.volgende span { grid-area: afstand; font-variant-numeric: tabular-nums; }
 
+    /* Haltekaartje */
+    #halte-info {
+      position: absolute;
+      display: none;
+      width: 250px;
+      padding: 12px 10px 10px 14px;
+      border-left: 4px solid #3f78c4;
+      z-index: 11;
+    }
+    #halte-info .kop { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; font-size: 14px; }
+    #halte-info .sluit {
+      border: 0; background: none; cursor: pointer; padding: 0 4px;
+      color: var(--muted); font-size: 20px; line-height: 1;
+    }
+    #halte-info .uitleg {
+      margin: 6px 0; font-size: 10px; color: var(--muted);
+      text-transform: uppercase; letter-spacing: 0.05em;
+    }
+    #halte-info .lijst { max-height: 230px; overflow-y: auto; }
+    #halte-info .lijn {
+      display: flex; align-items: center; gap: 8px; width: 100%;
+      padding: 4px 6px; border: 0; border-radius: 8px; background: none;
+      font-family: var(--font); font-size: 12px; color: var(--fg);
+      text-align: left; cursor: pointer;
+    }
+    #halte-info .lijn:hover:not(:disabled) { background: var(--accent-soft); }
+    #halte-info .lijn:disabled { opacity: 0.5; cursor: default; }
+    #halte-info .bestemming { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #halte-info .aantal { font-size: 11px; color: var(--muted); }
+
     /* Plaatsenkiezer */
     #steden {
       position: absolute;
@@ -402,6 +432,9 @@
   <!-- Bus info popup -->
   <div id="bus-info" class="panel"></div>
 
+  <!-- Haltekaartje -->
+  <div id="halte-info" class="panel"></div>
+
   <!-- Kantelregelaar -->
   <div id="kantel" class="panel">
     <label for="kantel-slider">Kanteling</label>
@@ -413,7 +446,7 @@
   <!-- Status -->
   <div id="laden"></div>
 
-  <script type="module" src="/js/kaart.js?v=49"></script>
-  <script type="module" src="/js/app.js?v=50"></script>
+  <script type="module" src="/js/kaart.js?v=50"></script>
+  <script type="module" src="/js/app.js?v=51"></script>
 </body>
 </html>

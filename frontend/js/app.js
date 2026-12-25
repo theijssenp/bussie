@@ -6,7 +6,7 @@
 // De versie-query hier moet gelijk lopen met index.html's <script>-tags:
 // Cloudflare cachet /js/*.js hardnekkig op URL, en zonder query blijft deze
 // import — anders dan de <script>-tag zelf — op een oude cache hangen.
-import { IsoRenderer, SCHIP_KLEUREN } from './kaart.js?v=49';
+import { IsoRenderer, SCHIP_KLEUREN } from './kaart.js?v=50';
 import { TegelBron } from './tegels.js?v=33';
 import { decodeerLijnen } from './lijnen.js?v=43';
 
@@ -359,6 +359,7 @@ function updateStatusregel() {
 
 function renderLoop() {
   renderer.render();
+  volgHalte();
   if (renderer.hoveredVehicle) volgPopup(renderer.hoveredVehicle);
   else if (renderer.hoveredSchip) volgPopup(renderer.hoveredSchip);
   else if (renderer.hoveredTrein) volgPopup(renderer.hoveredTrein);
@@ -1119,6 +1120,96 @@ function volgPopup(v) {
   busInfoDiv.style.left = Math.max(8, Math.min(x + 18, window.innerWidth - breedte - 8)) + 'px';
   busInfoDiv.style.top = Math.max(8, Math.min(y - hoogte - 14, window.innerHeight - hoogte - 8)) + 'px';
 }
+
+// ---------------------------------------------------------------------------
+// Haltekaartje — welke lijnen stoppen hier, en is er al een bus onderweg
+// ---------------------------------------------------------------------------
+
+const halteDiv = document.getElementById('halte-info');
+let openHalte = null;
+
+function veilig(tekst) {
+  const el = document.createElement('span');
+  el.textContent = tekst;
+  return el.innerHTML;
+}
+
+/** Per lijn en bestemming de bussen die deze halte nog voor zich hebben. */
+function lijnenBijHalte(halte) {
+  const perRoute = new Map(halte.routes.map(({ route, d }) => [route, d]));
+  const rijen = new Map();
+  for (const { route } of halte.routes) {
+    const bestemming = (route.bestemming || route.naam || '').replace(/^Groningen, /, '');
+    const sleutel = `${route.lijn}|${bestemming}`;
+    if (!rijen.has(sleutel)) {
+      rijen.set(sleutel, { lijn: route.lijn, bestemming, kleur: route.kleur, bussen: [], routes: new Set() });
+    }
+    rijen.get(sleutel).routes.add(route);
+  }
+  for (const v of vehicles) {
+    const d = perRoute.get(v._route);
+    if (d === undefined || v._d === undefined || v._d === null || v._d > d + 25) continue;
+    for (const rij of rijen.values()) {
+      if (rij.routes.has(v._route)) rij.bussen.push({ v, afstand: Math.max(0, d - v._d) });
+    }
+  }
+  for (const rij of rijen.values()) rij.bussen.sort((a, b) => a.afstand - b.afstand);
+  return [...rijen.values()].sort((a, b) =>
+    (b.bussen.length > 0) - (a.bussen.length > 0) ||
+    String(a.lijn).localeCompare(String(b.lijn), 'nl', { numeric: true }));
+}
+
+function tekenHalteKaart() {
+  if (!openHalte) return;
+  const rijen = lijnenBijHalte(openHalte);
+  const scroll = halteDiv.querySelector('.lijst')?.scrollTop || 0;
+  halteDiv.innerHTML = `
+    <div class="kop"><strong>${veilig(openHalte.naam.replace(/^Groningen, /, ''))}</strong>
+      <button class="sluit" aria-label="Sluiten">×</button></div>
+    <div class="uitleg">Lijnen bij deze halte · klik voor de bus</div>
+    <div class="lijst">${rijen.map((r, i) => `
+      <button class="lijn" data-i="${i}" ${r.bussen.length ? '' : 'disabled title="Geen bus onderweg in beeld"'}>
+        <span class="lijn-badge" style="background:${r.kleur};color:${tekstKleur(r.kleur)}">${veilig(r.lijn)}</span>
+        <span class="bestemming">${veilig(r.bestemming)}</span>
+        <span class="aantal">${r.bussen.length ? '×' + r.bussen.length : '–'}</span>
+      </button>`).join('')}</div>`;
+  halteDiv.querySelector('.lijst').scrollTop = scroll;
+  halteDiv.querySelector('.sluit').addEventListener('click', sluitHalte);
+  halteDiv.querySelectorAll('.lijn').forEach(el => el.addEventListener('click', () => {
+    const v = rijen[+el.dataset.i].bussen[0]?.v;
+    if (!v) return;
+    sluitHalte();
+    stopOpening();
+    vliegNaar({ x: v._dispWx ?? v._wx, y: v._dispWy ?? v._wy }, Math.max(renderer.cam.zoom, 2.5));
+    renderer.hoveredVehicle = v;
+    renderer.onHoverChange?.(v);
+  }));
+}
+
+function sluitHalte() {
+  openHalte = null;
+  halteDiv.style.display = 'none';
+}
+
+/** Het kaartje blijft bij zijn halte terwijl de kaart beweegt. */
+function volgHalte() {
+  if (!openHalte) return;
+  const p = renderer.worldToScreen(openHalte.x, openHalte.y);
+  if (p.x < -40 || p.x > innerWidth + 40 || p.y < -40 || p.y > innerHeight + 80) return sluitHalte();
+  const b = halteDiv.offsetWidth, h = halteDiv.offsetHeight;
+  halteDiv.style.left = Math.max(8, Math.min(p.x + 16, innerWidth - b - 8)) + 'px';
+  halteDiv.style.top = Math.max(8, Math.min(p.y - h / 2 - 14, innerHeight - h - 8)) + 'px';
+}
+
+renderer.onHalteKlik = (halte) => {
+  if (!halte) return sluitHalte();
+  openHalte = halte;
+  halteDiv.style.display = 'block';
+  tekenHalteKaart();
+  volgHalte();
+};
+setInterval(tekenHalteKaart, 5000);
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape') sluitHalte(); });
 
 // ---------------------------------------------------------------------------
 // Kleurhulpje — donkere of lichte tekst op een gekleurd badge

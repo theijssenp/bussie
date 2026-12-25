@@ -4,6 +4,7 @@
 // ============================================================
 
 import { TreinVolger, SPRONG as TREIN_SPRONG } from './treinvolger.js?v=1';
+import { BusWegen, rijdtOpWeg } from './busweg.js?v=1';
 
 const TAU = Math.PI * 2;
 
@@ -21,6 +22,15 @@ const PLAATS_TOT = 0.9;
 // Onder deze zoom worden bussen stipjes: een busje van drie beeldpunten
 // is toch niet te herkennen, en het scheelt duizenden tekenopdrachten
 const STIP_ZOOM = 0.5;
+
+// Vanaf deze zoom ligt er onder de bussen een echte weg: donker asfalt met
+// een witte rand en een onderbroken middenstreep. Verder uitgezoomd zijn het
+// de gekleurde lijnen, want daar is een weg te smal om iets aan te zien.
+const WEG_ZOOM = 0.6;
+const WEG_BREEDTE = 9;     // meter
+
+// Vanaf deze zoom staan er haltebordjes; daaronder gele stippen
+const BORD_ZOOM = 1.3;
 
 // Zover mag een busje maximaal meekantelen met de weg (30°)
 const MAX_BUSKANTELING = Math.PI / 6;
@@ -223,8 +233,12 @@ export class IsoRenderer {
         buildingSide: '#b4b4b0',
         buildingLijn: 'rgba(43,48,56,0.06)',
         bebouwing: '#d3cec4',      // platte stadsvlek ver uitgezoomd
-        asfalt: '#565d69',         // wegdek onder de buslijnen
-        asfaltRand: '#3f4650',
+        asfalt: '#465069',         // wegdek onder de bussen
+        asfaltRand: '#f4f7fa',     // stoeprand langs het asfalt
+        asfaltStreep: '#ffffff',   // onderbroken middenstreep
+        bord: '#f7c531',           // haltebord
+        bordInkt: '#2f3646',
+        bordPaal: '#6d7787',
         routeRand: 'rgba(255,255,255,0.95)',  // lichte omlijsting om een lijn
         routeSchaduw: 'rgba(30,38,52,0.28)',  // zachte rand daarbuiten
         routeGrijs: '#a9b6c3',     // lijnen zonder eigen kleur
@@ -256,8 +270,12 @@ export class IsoRenderer {
         buildingSide: '#1c212c',
         buildingLijn: 'rgba(0,0,0,0.25)',
         bebouwing: '#212734',      // platte stadsvlek ver uitgezoomd
-        asfalt: '#2f3641',         // wegdek onder de buslijnen
-        asfaltRand: '#1c222b',
+        asfalt: '#3a445a',         // wegdek onder de bussen
+        asfaltRand: '#5b677e',     // stoeprand langs het asfalt
+        asfaltStreep: '#c9d2de',   // onderbroken middenstreep
+        bord: '#f0bd2c',           // haltebord
+        bordInkt: '#1a202b',
+        bordPaal: '#8a95a6',
         routeRand: 'rgba(8,11,16,0.9)',
         routeSchaduw: 'rgba(0,0,0,0.35)',
         routeGrijs: '#c3ccd6',
@@ -521,6 +539,7 @@ export class IsoRenderer {
       // Zichtbaar deel: alleen wat binnen de kaartrand valt, opgeknipt in
       // losse stukken zodat een lijn niet dwars door leeg gebied doorloopt.
       r._segmenten = this.knipOpKaart(r.pts);
+      r._opWeg = rijdtOpWeg(r);
       // Op shape_id vinden we de vorm van één specifieke rit; op route_id de
       // hoofdvorm van de lijn. Varianten dragen geen route_id en komen dus
       // alleen in de eerste index.
@@ -541,13 +560,16 @@ export class IsoRenderer {
       for (const h of r.haltes || []) {
         let entry = perHalte.get(h.id);
         if (!entry) {
-          entry = { id: h.id, naam: h.naam, x: h.x, y: h.y, lijnen: new Set() };
+          entry = { id: h.id, naam: h.naam, x: h.x, y: h.y, lijnen: new Set(), routes: [], bus: false };
           perHalte.set(h.id, entry);
         }
         entry.lijnen.add(r.lijn);
+        entry.routes.push({ route: r, d: h.d });
+        if (r._opWeg) entry.bus = true;
       }
     }
     this.haltes = [...perHalte.values()];
+    this.busWegen = new BusWegen(this.lijnen);
   }
 
   /** Knip een polyline op de rand van het gebied waar we tegels van hebben. */
@@ -1979,10 +2001,14 @@ export class IsoRenderer {
       this.tekenStations(bgCtx);
 
       this._bgSnapshot = snap;
-      this._bgVies = false;
+      // Wegvakken die nog niet uitgerekend zijn komen er de volgende beurt bij
+      this._bgVies = !!this._wegenOnaf;
+      this._wegenOnaf = false;
     }
 
     mainCtx.drawImage(this.achtergrondCanvas, 0, 0, this.vw, this.vh);
+
+    this.tekenGekozenRoute(mainCtx);
 
     // Bewegende lagen: elk frame vers, maar samen ruim onder de 1ms
     this.tekenSchepen(mainCtx);
@@ -2047,6 +2073,13 @@ export class IsoRenderer {
         ctx.lineCap = 'round';
       }
 
+    }
+
+    // De buswegen liggen op de grond: over water, groen en gewone straten
+    // heen, maar achter de gebouwen langs.
+    this.tekenBusWegen(ctx, bounds);
+
+    for (const t of tegels) {
       // Op de grove niveaus staan er geen panden in de tegel maar
       // samengevatte blokken. Die als gebouw overeind zetten geeft een
       // schaakbord; plat meelopen met de ondergrond leest als een stadsvlek
@@ -2476,6 +2509,78 @@ export class IsoRenderer {
     return { sx, sy };
   }
 
+  /** Liggen de bussen op dit zoomniveau op een weg in plaats van op een lijn? */
+  metWegen() {
+    return this.cam.zoom >= WEG_ZOOM && !!this.busWegen;
+  }
+
+  /**
+   * De straten waar bussen rijden. Eerst overal de witte rand, dan overal
+   * het asfalt en dan pas de strepen: zo lopen kruisingen en afslagen
+   * naadloos in elkaar over.
+   */
+  tekenBusWegen(ctx, bounds) {
+    if (!this.metWegen()) return;
+    const c = this.colors, z = this.cam.zoom, p = this._proj;
+    const { vakken, compleet } = this.busWegen.zichtbaar(bounds);
+    // Nog niet alles uitgerekend: volgende tekenbeurt verder
+    this._wegenOnaf = !compleet;
+
+    const pad = (soort) => {
+      ctx.beginPath();
+      for (const vak of vakken) {
+        for (const s of vak[soort]) {
+          for (let i = 0; i < s.length; i += 2) {
+            const dx = s[i] - p.cx, dy = s[i + 1] - p.cy;
+            const x = (dx * p.cos - dy * p.sin) * p.z + p.ox;
+            const y = (dx * p.sin + dy * p.cos) * p.tiltZ + p.oy;
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+        }
+      }
+    };
+
+    const breed = WEG_BREEDTE * z;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    pad('weg');
+    ctx.strokeStyle = c.asfaltRand;
+    ctx.lineWidth = breed + Math.max(2, 2.4 * z);
+    ctx.stroke();
+    ctx.strokeStyle = c.asfalt;
+    ctx.lineWidth = breed;
+    ctx.stroke();
+
+    if (z >= 1) {
+      pad('streep');
+      ctx.lineCap = 'butt';
+      ctx.setLineDash([5 * z, 5 * z]);
+      ctx.strokeStyle = c.asfaltStreep;
+      ctx.lineWidth = Math.max(0.9, 0.55 * z);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.lineCap = 'round';
+    }
+  }
+
+  /** De route van de aangewezen bus, in zijn eigen kleur over het asfalt. */
+  tekenGekozenRoute(ctx) {
+    const r = this.hoveredVehicle?._route;
+    if (!r || !r._opWeg || !this.metWegen()) return;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = Math.max(2.4, Math.min(6, 2.2 * this.cam.zoom));
+    ctx.strokeStyle = zonderEigenKleur(r.kleur) ? this.colors.routeGrijs : r.kleur;
+    ctx.beginPath();
+    for (const seg of r._segmenten) {
+      const s = this.schermPunten(seg.pts, 1, 0);
+      ctx.moveTo(s.sx[0], s.sy[0]);
+      for (let k = 1; k < s.sx.length; k++) ctx.lineTo(s.sx[k], s.sy[k]);
+    }
+    ctx.stroke();
+  }
+
   /**
    * De buslijnen, zoals op een metrokaart: elke lijn een eigen felle streep
    * met een lichte rand, en lijnen die dezelfde weg delen naast elkaar in
@@ -2505,10 +2610,14 @@ export class IsoRenderer {
     // Elk zichtbaar stuk één keer projecteren, ingedeeld in drie lagen:
     // gedimd (weggefilterd), grijs (geen eigen kleur) en gekleurd.
     const lagen = [[], [], []];
+    const wegen = this.metWegen();
     for (const r of this.lijnen) {
       if (!r._segmenten) continue;
       if (minLengte && (r.lengte || 0) < minLengte) continue;
       const actief = this.zichtbaar(r.lijn);
+      // Dichtbij ligt er asfalt; alleen een gekozen lijn krijgt daar nog kleur
+      const opWeg = wegen && r._opWeg;
+      if (opWeg && !(gefilterd && actief)) continue;
       const grijs = zonderEigenKleur(r.kleur);
       const laag = gefilterd && !actief ? 0 : grijs ? 1 : 2;
       const kleur = grijs ? c.routeGrijs : r.kleur;
@@ -2517,7 +2626,7 @@ export class IsoRenderer {
         if (b.maxX < bounds.minX || b.minX > bounds.maxX ||
             b.maxY < bounds.minY || b.minY > bounds.maxY) continue;
         if (seg.pts.length < 2) continue;
-        lagen[laag].push({ kleur, s: this.schermPunten(seg.pts, stap, strook) });
+        lagen[laag].push({ kleur, s: this.schermPunten(seg.pts, stap, opWeg ? 0 : strook) });
       }
     }
 
@@ -2559,32 +2668,97 @@ export class IsoRenderer {
     }
   }
 
+  /** Staat deze halte op de kaart, gegeven de lijnfilter? */
+  halteZichtbaar(h) {
+    if (this.filteredLines.size === 0) return true;
+    for (const lijn of h.lijnen) if (this.filteredLines.has(lijn)) return true;
+    return false;
+  }
+
   tekenHaltes(ctx) {
     const z = this.cam.zoom;
+    this._halteBeeld = [];
     if (z < 0.85 || !this.haltes.length) return;
     const c = this.colors;
     const r = Math.max(2, Math.min(4.5, 1.4 * z));
-    const gefilterd = this.filteredLines.size > 0;
-
-    ctx.lineWidth = Math.max(1, r * 0.55);
-    ctx.strokeStyle = c.halteRing;
-    ctx.fillStyle = c.halte;
+    const borden = z >= BORD_ZOOM;
 
     for (const h of this.haltes) {
-      if (gefilterd) {
-        let zichtbaar = false;
-        for (const lijn of h.lijnen) {
-          if (this.filteredLines.has(lijn)) { zichtbaar = true; break; }
-        }
-        if (!zichtbaar) continue;
-      }
       const p = this.worldToScreen(h.x, h.y);
-      if (p.x < -10 || p.x > this.vw + 10 || p.y < -10 || p.y > this.vh + 10) continue;
+      if (p.x < -20 || p.x > this.vw + 20 || p.y < -10 || p.y > this.vh + 50) continue;
+      if (!this.halteZichtbaar(h)) continue;
+      this._halteBeeld.push({ h, x: p.x, y: p.y });
+    }
+    // Van achter naar voren, zodat bordjes elkaar goed overlappen
+    this._halteBeeld.sort((a, b) => a.y - b.y);
+
+    const s = Math.max(0.8, Math.min(1.5, 0.45 + z * 0.3));
+    for (const { h, x, y } of this._halteBeeld) {
+      if (h.bus && borden) {
+        this.tekenHaltebord(ctx, x, y, s);
+        continue;
+      }
       ctx.beginPath();
-      ctx.arc(p.x, p.y, r, 0, TAU);
+      ctx.arc(x, y, r, 0, TAU);
+      ctx.fillStyle = h.bus ? c.bord : c.halte;
       ctx.fill();
+      ctx.lineWidth = Math.max(1, r * (h.bus ? 0.4 : 0.55));
+      ctx.strokeStyle = h.bus ? c.bordInkt : c.halteRing;
       ctx.stroke();
     }
+    this._bordSchaal = borden ? s : 0;
+  }
+
+  /** Een geel haltebord op een paal; (x, y) is de voet van de paal. */
+  tekenHaltebord(ctx, x, y, s) {
+    const c = this.colors;
+    const b = 11 * s, h = 14 * s, top = y - 25 * s, links = x - b / 2;
+
+    ctx.fillStyle = c.schaduw;
+    ctx.beginPath();
+    ctx.ellipse(x + 1.5 * s, y, 4.5 * s, 1.8 * s, 0, 0, TAU);
+    ctx.fill();
+
+    ctx.fillStyle = c.bordPaal;
+    ctx.fillRect(x - 0.8 * s, top + h, 1.6 * s, 25 * s - h);
+
+    // Dikte van het bord, en dan het bord zelf
+    ctx.fillStyle = '#b98a14';
+    afgerondeRechthoek(ctx, links + 1.3 * s, top + 0.6 * s, b, h, 2.2 * s);
+    ctx.fill();
+    ctx.fillStyle = c.bord;
+    afgerondeRechthoek(ctx, links, top, b, h, 2.2 * s);
+    ctx.fill();
+
+    // Busje van voren: bak, voorruit, wielen en koplampen
+    ctx.fillStyle = c.bordInkt;
+    afgerondeRechthoek(ctx, x - 3.4 * s, top + 1.9 * s, 6.8 * s, 6.6 * s, 1.3 * s);
+    ctx.fill();
+    ctx.fillRect(x - 2.8 * s, top + 8.2 * s, 1.5 * s, 1.2 * s);
+    ctx.fillRect(x + 1.3 * s, top + 8.2 * s, 1.5 * s, 1.2 * s);
+    ctx.fillStyle = c.bord;
+    ctx.fillRect(x - 2.4 * s, top + 3.1 * s, 4.8 * s, 2.5 * s);
+    ctx.fillRect(x - 2.4 * s, top + 6.6 * s, 1.1 * s, 0.9 * s);
+    ctx.fillRect(x + 1.3 * s, top + 6.6 * s, 1.1 * s, 0.9 * s);
+    // De dienstregeling eronder
+    ctx.fillStyle = c.bordInkt;
+    ctx.fillRect(x - 3.4 * s, top + 10.8 * s, 6.8 * s, 1.1 * s);
+  }
+
+  /** De bushalte onder dit schermpunt, of null. */
+  halteOp(sx, sy, ruim = 0) {
+    const s = this._bordSchaal || 0;
+    let beste = null, besteAfstand = Infinity;
+    for (const { h, x, y } of this._halteBeeld || []) {
+      if (!h.bus) continue;
+      const raak = s
+        ? Math.abs(sx - x) < 7 * s + ruim && sy > y - 26 * s - ruim && sy < y + 3 * s + ruim
+        : Math.hypot(sx - x, sy - y) < 8 + ruim;
+      if (!raak) continue;
+      const d = Math.hypot(sx - x, sy - (y - 17 * s));
+      if (d < besteAfstand) { besteAfstand = d; beste = h; }
+    }
+    return beste;
   }
 
   tekenVoertuigen(ctx) {
@@ -2599,6 +2773,7 @@ export class IsoRenderer {
     this._busSchaal = schaal;
 
     const { strook } = this.lijnMaten();
+    const wegen = this.metWegen();
 
     // Van achter naar voren tekenen zodat bussen elkaar netjes overlappen
     const zichtbaar = [];
@@ -2611,9 +2786,17 @@ export class IsoRenderer {
         v._sx = undefined; // buiten beeld: niet meer aanwijsbaar
         continue;
       }
-      // Op zijn eigen strook in de bundel, niet in het midden ervan
-      if (strook > 0 && v._route && pos.d !== undefined &&
+      if (wegen && v._route?._opWeg) {
+        // Rechts van de middenstreep
+        if (pos.hoek !== null && pos.hoek !== undefined) {
+          const h = this.schermHoek(pos.hoek);
+          const s = WEG_BREEDTE * z * 0.2;
+          p.x -= Math.sin(h) * s;
+          p.y += Math.cos(h) * s;
+        }
+      } else if (strook > 0 && v._route && pos.d !== undefined &&
           pos.hoek !== null && pos.hoek !== undefined) {
+        // Op zijn eigen strook in de bundel, niet in het midden ervan
         const o = this.verschuivingOp(v._route, pos.d);
         if (o) {
           const h = this.schermHoek(pos.hoek);
@@ -3354,6 +3537,11 @@ export class IsoRenderer {
       }
     });
 
+    canvas.addEventListener('click', (e) => {
+      if (this._gesleept) return;
+      this.kiesHalte(e.clientX, e.clientY);
+    });
+
     canvas.addEventListener('dblclick', (e) => {
       // Waar je dubbelklikt wil je heen; de camera glijdt er zelf naartoe
       const doel = this.screenToWorld(e.clientX, e.clientY);
@@ -3421,10 +3609,18 @@ export class IsoRenderer {
     canvas.addEventListener('touchend', (e) => {
       // Tik zonder slepen = bus aantippen (mobiel heeft geen hover)
       if (this.dragging && !this._gesleept && e.changedTouches.length === 1) {
-        this.checkHover(e.changedTouches[0].clientX, e.changedTouches[0].clientY);
+        const { clientX, clientY } = e.changedTouches[0];
+        this.checkHover(clientX, clientY);
+        this.kiesHalte(clientX, clientY, 6);
       }
       this.dragging = false;
     });
+  }
+
+  /** Klik of tik: een halte openen. Een voertuig dat eroverheen staat wint. */
+  kiesHalte(sx, sy, ruim = 0) {
+    const bezet = this.hoveredVehicle || this.hoveredSchip || this.hoveredTrein;
+    this.onHalteKlik?.(bezet ? null : this.halteOp(sx, sy, ruim));
   }
 
   /** Zoek de bus onder de cursor — op de posities zoals ze getekend zijn. */
@@ -3465,6 +3661,8 @@ export class IsoRenderer {
         schip = null;
       }
     }
+
+    this.canvas.style.cursor = !bus && !schip && !trein && this.halteOp(sx, sy) ? 'pointer' : '';
 
     if (bus !== this.hoveredVehicle) {
       this.hoveredVehicle = bus;
